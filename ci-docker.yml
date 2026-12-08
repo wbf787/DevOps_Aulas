@@ -1,0 +1,112 @@
+name: Pipeline de Integracao Continua (CI)
+
+# Define como e quando o pipeline sera executado automaticamente
+# on é um gatilho de eventos dentro do repositório, isto é, quando
+# um evento ocorre podemos especificar tarefas a serem executadas
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+# No caso, aqui, quando empurramos algo nas branches main e develop ou
+# quando um pull request é realizado, executamos a tarefa abaixo.
+# Você pode executar múltiplos jobs, contanto que obedeça as regras de
+# estruturação do yaml.
+jobs:
+  validar-projeto:
+  # runs-on especifica em que OS a tarefa deve rodar, mais informações
+  # sobre outras alternativas aqui: https://github.com/actions/runner-images
+    runs-on: ubuntu-latest
+    # steps especifica uma lista de subetapas que precisam ser completadas
+    # antes da tarefa ser considerada completa
+    steps:
+      # 1. Baixa o codigo do repositorio para o servidor de testes do GitHub
+      # name especifica um título para cada tarefa que entrará no log
+      - name: Baixar codigo do repositorio
+      # uses: referencia um conjunto de ações pré-construído
+      # esse aqui em particular baixa o repositorio para o "Pipeline runner"
+      # do github de forma que as proximas etapas possam acessar os arquivos
+      # mais informações aqui: https://github.com/actions/checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 2. Configura o ambiente Node.js (necessario para ferramentas de validacao)
+      - name: Configurar Node.js
+      # fazemos o setup do node porque o nosso validador de html tem ele como
+      # depencia.
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      # 3. Faz uma passagem avaliando a boa formação dos arquivos html
+      - name: Validar estrutura HTML (HTMLHint)
+      # run: executa comandos shell como se estivéssemos no terminal local
+      # ou seja, aqui podemos usar quaisquer comandos linux para fazer operações
+      # muito cuidado para não acabar desfazendo algo que já fizeram
+        run: |
+          if find . -name "*.html" -not -path "./node_modules/*" | grep -q .; then
+            npx htmlhint "**/*.html" --ignore "**/node_modules/**"
+          else
+            echo "Nenhum arquivo HTML solto encontrado para validar."
+          fi
+
+      # 4. Se o projeto tiver package.json (React, Vue, Next, Node), testa a instalacao e o build
+      - name: Validar Build de Projeto Node.js (se existir)
+      # Aqui fazemos a mesma coisa para um projeto que envolva node, ou seja
+      # se houver um package.json, então tem a propria sequencia de dependencias 
+      # doo package.json para executar
+        run: |
+          if [ -f "package.json" ]; then
+            echo "Projeto Node.js detectado. Instalando dependencias..."
+            npm install
+            npm run build --if-present
+            npm test --if-present
+          else
+            echo "Projeto estatico (sem package.json). Etapa de build ignorada."
+          fi
+  criar-imagem:
+    needs: validar-projeto
+    # Só gera a imagem quando o código entra na main (evita gerar em pull requests)
+    # lembrem de mexer aqui se o seu branch principal se chamar master em vez de main
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+
+    # Permissão necessária para salvar a imagem no github packages (GHCR)
+    # que é um repositório de pacotes de conteiner dentro do github
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Baixar código do repositório
+        uses: actions/checkout@v4
+
+      - name: Fazer login no GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          # o proprio github usa o seu usuário dono do repositorio
+          # e credenciais geradas pra eles para autenticar o acesso ao GHCR
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extrair metadados (tags) para a imagem
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          # o proprio github utiliza metadados do seu repositorio
+          # para que voce nao tenha que fazer isso manualmente
+          # na prática é basicamente transformar tudo em lowercase
+          # com o formato: ghcr.io/username/applicationname:main
+          images: ghcr.io/${{ github.repository }}
+
+      - name: Construir e Enviar a imagem Docker
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          # aqui empacotamos a imagem com as informações necessárias
+          # de tags e rótulos necessários para ela poder rodar
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
